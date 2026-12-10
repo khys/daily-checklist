@@ -5,7 +5,9 @@ import android.app.AlertDialog;
 import android.app.TimePickerDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
 import android.content.res.ColorStateList;
+import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Typeface;
@@ -16,6 +18,7 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.OpenableColumns;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -38,22 +41,24 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.text.SimpleDateFormat;
+import java.util.Date;
 import java.util.HashMap;
+import java.util.Iterator;
+import java.util.Locale;
 import java.util.TimeZone;
 import java.util.UUID;
 
 public class MainActivity extends Activity {
     // ---------- model ----------
-    static class TaskItem { String id, name; long checkedAt; }
-    static class CheckList {
-        String id, name, mode; // mode: "auto" | "manual"
-        int resetMinutes = 4 * 60;
-        long manualResetAt = 0;
-        ArrayList<TaskItem> tasks = new ArrayList<>();
-    }
+    // v1.5: モデルは SyncLogic の Data/ListData/TaskData に移した (同期マージと
+    // JVMテストのため)。内部 SharedPreferences が作業コピーで、同期ファイルは
+    // その JSON を SAF 経由で共有するだけ。同期ファイル未設定時は従来どおり。
 
     private static final int REQ_EXPORT = 1001;
     private static final int REQ_IMPORT = 1002;
+    private static final int REQ_SYNC_OPEN = 1003;
+    private static final int REQ_SYNC_CREATE = 1004;
     private static final int PRIMARY = Color.rgb(0, 121, 107);      // #00796B (teal)
     private static final int PRIMARY_DARK = Color.rgb(0, 105, 92);  // #00695C
     private static final int TEAL_PALE = Color.rgb(224, 242, 241);  // #E0F2F1
@@ -66,7 +71,9 @@ public class MainActivity extends Activity {
     private static final int TRACK = Color.rgb(224, 230, 232);
     private static final int DANGER = Color.rgb(198, 40, 40);
 
-    private ArrayList<CheckList> lists = new ArrayList<>();
+    private SyncLogic.Data data = new SyncLogic.Data();
+    private volatile boolean syncBusy = false;
+    private volatile boolean syncWritePending = false;
     private String currentId = null;
     private boolean settingsOpen = false;
     private String pendingExport = null;
@@ -88,20 +95,30 @@ public class MainActivity extends Activity {
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         load();
-        if (lists.isEmpty()) {
-            CheckList l = new CheckList();
-            l.id = newId(); l.name = "寝る前"; l.mode = "auto"; l.resetMinutes = 4 * 60;
-            lists.add(l); currentId = l.id; save();
-        }
-        if (current() == null) currentId = lists.get(0).id;
+        ensureDefaultList();
+        save(); // v1.4 以前のデータのマイグレーション結果を確定させる
         buildUi();
         syncKnownPeriods();
         render();
+        syncFromFile();
+    }
+
+    /** リストが1つも無い状態 (初回起動 / 同期で全削除) では空リストを1つ作る。 */
+    private void ensureDefaultList() {
+        if (data.lists.isEmpty()) {
+            long now = System.currentTimeMillis();
+            SyncLogic.ListData l = new SyncLogic.ListData();
+            l.id = newId(); l.name = "寝る前"; l.mode = "auto"; l.resetMinutes = 4 * 60;
+            l.updatedAt = now; l.orderKey = SyncLogic.ORDER_STEP; l.orderUpdatedAt = now;
+            data.lists.add(l); currentId = l.id;
+        }
+        if (current() == null) currentId = data.lists.get(0).id;
     }
 
     @Override protected void onResume() {
         super.onResume();
         checkCrossing(true);
+        syncFromFile();
         if (!ticking) { ticking = true; handler.postDelayed(ticker, 1000); }
     }
 
@@ -114,88 +131,317 @@ public class MainActivity extends Activity {
     // ---------- persistence ----------
     private SharedPreferences prefs() { return getSharedPreferences("daily_checklist", MODE_PRIVATE); }
 
+    /** ローカル保存のみ (作業コピー)。 */
     private void save() {
         try {
-            JSONObject rootJ = new JSONObject();
+            JSONObject rootJ = dataToJson(data);
             rootJ.put("currentId", currentId == null ? JSONObject.NULL : currentId);
-            JSONArray arr = new JSONArray();
-            for (CheckList l : lists) arr.put(listToJson(l));
-            rootJ.put("lists", arr);
             prefs().edit().putString("data", rootJ.toString()).apply();
         } catch (Exception ignored) {}
     }
 
+    /** データ変更時の保存: ローカル保存 + 同期ファイルへの書き出し。 */
+    private void persist() {
+        save();
+        writeSyncFile();
+    }
+
     private void load() {
-        lists.clear();
+        data = new SyncLogic.Data();
         String s = prefs().getString("data", null);
         if (s == null) return;
         try {
             JSONObject rootJ = new JSONObject(s);
             currentId = rootJ.isNull("currentId") ? null : rootJ.optString("currentId", null);
-            JSONArray arr = rootJ.getJSONArray("lists");
-            for (int i = 0; i < arr.length(); i++) lists.add(listFromJson(arr.getJSONObject(i)));
-        } catch (Exception e) { lists.clear(); }
+            data = dataFromJson(rootJ);
+        } catch (Exception e) { data = new SyncLogic.Data(); }
     }
 
-    private static JSONObject listToJson(CheckList l) throws Exception {
+    private static JSONObject dataToJson(SyncLogic.Data d) throws Exception {
+        JSONObject root = new JSONObject();
+        root.put("app", "daily-checklist");
+        root.put("version", 2);
+        JSONArray arr = new JSONArray();
+        for (SyncLogic.ListData l : d.lists) arr.put(listToJson(l));
+        root.put("lists", arr);
+        JSONObject lt = new JSONObject();
+        for (String k : d.listTombstones.keySet()) lt.put(k, d.listTombstones.get(k));
+        root.put("listTombstones", lt);
+        JSONObject tt = new JSONObject();
+        for (String k : d.taskTombstones.keySet()) tt.put(k, d.taskTombstones.get(k));
+        root.put("taskTombstones", tt);
+        return root;
+    }
+
+    /**
+     * JSON → Data。v1.4 以前の形式 (updatedAt 等が無い) も読める:
+     * その場合は updatedAt/orderUpdatedAt = 0、checkUpdatedAt = checkedAt、
+     * orderKey は出現順から振り直す。ID が UUID 形式でなければ UUID に
+     * 置き換える (データとチェック状態はそのまま引き継ぐ)。
+     */
+    private static SyncLogic.Data dataFromJson(JSONObject root) {
+        SyncLogic.Data d = new SyncLogic.Data();
+        JSONArray arr = root.optJSONArray("lists");
+        if (arr != null) for (int i = 0; i < arr.length(); i++) {
+            JSONObject j = arr.optJSONObject(i);
+            if (j != null) d.lists.add(listFromJson(j, i));
+        }
+        readTombstones(root.optJSONObject("listTombstones"), d.listTombstones);
+        readTombstones(root.optJSONObject("taskTombstones"), d.taskTombstones);
+        SyncLogic.sortData(d);
+        return d;
+    }
+
+    private static void readTombstones(JSONObject j, java.util.HashMap<String, Long> into) {
+        if (j == null) return;
+        Iterator<String> it = j.keys();
+        while (it.hasNext()) {
+            String k = it.next();
+            into.put(k, j.optLong(k, 0));
+        }
+    }
+
+    private static JSONObject listToJson(SyncLogic.ListData l) throws Exception {
         JSONObject j = new JSONObject();
         j.put("id", l.id); j.put("name", l.name); j.put("mode", l.mode);
         j.put("resetMinutes", l.resetMinutes); j.put("manualResetAt", l.manualResetAt);
+        j.put("updatedAt", l.updatedAt);
+        j.put("orderKey", l.orderKey); j.put("orderUpdatedAt", l.orderUpdatedAt);
         JSONArray ta = new JSONArray();
-        for (TaskItem t : l.tasks) {
+        for (SyncLogic.TaskData t : l.tasks) {
             JSONObject tj = new JSONObject();
             tj.put("id", t.id); tj.put("name", t.name); tj.put("checkedAt", t.checkedAt);
+            tj.put("checkUpdatedAt", t.checkUpdatedAt);
+            tj.put("updatedAt", t.updatedAt);
+            tj.put("orderKey", t.orderKey); tj.put("orderUpdatedAt", t.orderUpdatedAt);
             ta.put(tj);
         }
         j.put("tasks", ta);
         return j;
     }
 
-    private static CheckList listFromJson(JSONObject j) {
-        CheckList l = new CheckList();
-        l.id = j.optString("id", newId());
+    private static boolean isUuid(String id) {
+        if (id == null) return false;
+        try { UUID.fromString(id); return true; } catch (Exception e) { return false; }
+    }
+
+    private static SyncLogic.ListData listFromJson(JSONObject j) { return listFromJson(j, 0); }
+
+    private static SyncLogic.ListData listFromJson(JSONObject j, int index) {
+        SyncLogic.ListData l = new SyncLogic.ListData();
+        l.id = j.optString("id", "");
+        if (!isUuid(l.id)) l.id = newId();
         l.name = j.optString("name", "リスト");
         l.mode = "manual".equals(j.optString("mode", "auto")) ? "manual" : "auto";
         l.resetMinutes = j.optInt("resetMinutes", 4 * 60);
         if (l.resetMinutes < 0 || l.resetMinutes > 1439) l.resetMinutes = 4 * 60;
         l.manualResetAt = j.optLong("manualResetAt", 0);
+        l.updatedAt = j.optLong("updatedAt", 0);
+        l.orderKey = j.optLong("orderKey", 0);
+        if (l.orderKey == 0) l.orderKey = (index + 1) * SyncLogic.ORDER_STEP;
+        l.orderUpdatedAt = j.optLong("orderUpdatedAt", 0);
         JSONArray ta = j.optJSONArray("tasks");
         if (ta != null) for (int i = 0; i < ta.length(); i++) {
             JSONObject tj = ta.optJSONObject(i);
             if (tj == null) continue;
-            TaskItem t = new TaskItem();
-            t.id = tj.optString("id", newId());
+            SyncLogic.TaskData t = new SyncLogic.TaskData();
+            t.id = tj.optString("id", "");
+            if (!isUuid(t.id)) t.id = newId();
             t.name = tj.optString("name", "");
             t.checkedAt = tj.optLong("checkedAt", 0);
+            t.checkUpdatedAt = tj.optLong("checkUpdatedAt", t.checkedAt);
+            t.updatedAt = tj.optLong("updatedAt", 0);
+            t.orderKey = tj.optLong("orderKey", 0);
+            if (t.orderKey == 0) t.orderKey = (i + 1) * SyncLogic.ORDER_STEP;
+            t.orderUpdatedAt = tj.optLong("orderUpdatedAt", 0);
             if (!t.name.isEmpty()) l.tasks.add(t);
         }
         return l;
     }
 
     private static String newId() { return UUID.randomUUID().toString(); }
-    private CheckList current() {
-        for (CheckList l : lists) if (l.id.equals(currentId)) return l;
-        return lists.isEmpty() ? null : lists.get(0);
+    private SyncLogic.ListData current() {
+        for (SyncLogic.ListData l : data.lists) if (l.id.equals(currentId)) return l;
+        return data.lists.isEmpty() ? null : data.lists.get(0);
     }
 
-    private boolean isDone(CheckList l, TaskItem t, long now) {
+    private boolean isDone(SyncLogic.ListData l, SyncLogic.TaskData t, long now) {
         if ("manual".equals(l.mode)) return PeriodLogic.isDoneManual(t.checkedAt, l.manualResetAt);
         return PeriodLogic.isDoneAuto(t.checkedAt, now, l.resetMinutes, l.manualResetAt, TimeZone.getDefault());
+    }
+
+
+    // ---------- sync (SAF JSON file) ----------
+    private Uri syncUri() {
+        String s = prefs().getString("syncUri", null);
+        return s == null ? null : Uri.parse(s);
+    }
+
+    private String syncFileName() {
+        String name = prefs().getString("syncFileName", null);
+        if (name != null && !name.isEmpty()) return name;
+        Uri uri = syncUri();
+        return uri == null ? null : queryDisplayName(uri);
+    }
+
+    private String queryDisplayName(Uri uri) {
+        try (Cursor c = getContentResolver().query(uri, null, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int i = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (i >= 0) {
+                    String name = c.getString(i);
+                    if (name != null && !name.isEmpty()) return name;
+                }
+            }
+        } catch (Exception ignored) {}
+        String seg = uri.getLastPathSegment();
+        return seg != null && !seg.isEmpty() ? seg : "同期ファイル";
+    }
+
+    private static String formatSyncTime(long millis) {
+        return new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.JAPAN).format(new Date(millis));
+    }
+
+    private void recordSyncOk() {
+        prefs().edit().putLong("lastSyncAt", System.currentTimeMillis())
+            .remove("lastSyncError").apply();
+    }
+
+    private void recordSyncError(Exception e) {
+        String msg = e.getMessage();
+        if (msg == null || msg.isEmpty()) msg = e.getClass().getSimpleName();
+        if (msg.length() > 80) msg = msg.substring(0, 80);
+        prefs().edit().putString("lastSyncError",
+            formatSyncTime(System.currentTimeMillis()) + " " + msg).apply();
+    }
+
+    /** 状態行2: 最終同期時刻、失敗時は理由を時刻つきで出す。 */
+    private String lastSyncLine() {
+        String err = prefs().getString("lastSyncError", null);
+        if (err != null && !err.isEmpty()) return "最終同期：失敗（" + err + "）";
+        long at = prefs().getLong("lastSyncAt", 0);
+        if (at <= 0) return "最終同期：まだ同期していません";
+        return "最終同期：" + formatSyncTime(at);
+    }
+
+    private void writeSyncFile() {
+        final Uri uri = syncUri();
+        if (uri == null) return;
+        if (syncBusy) { syncWritePending = true; return; }
+        syncBusy = true;
+        final String json;
+        try {
+            json = dataToJson(data).toString();
+        } catch (Exception e) {
+            syncBusy = false;
+            recordSyncError(e);
+            return;
+        }
+        new Thread(() -> {
+            try (OutputStream os = getContentResolver().openOutputStream(uri, "wt")) {
+                if (os == null) throw new java.io.IOException("ファイルを開けませんでした");
+                os.write(json.getBytes(StandardCharsets.UTF_8));
+                recordSyncOk();
+            } catch (Exception e) {
+                // Drive 側がオフライン等でもローカル動作は続ける。失敗は状態行に残す
+                recordSyncError(e);
+            } finally {
+                syncBusy = false;
+                if (syncWritePending) {
+                    syncWritePending = false;
+                    handler.post(this::writeSyncFile);
+                }
+            }
+        }).start();
+    }
+
+    private void syncFromFile() { syncFromFile(false); }
+
+    /** 起動/復帰/手動: 同期ファイルを読み、差分があればマージして取り込む。 */
+    private void syncFromFile(final boolean manual) {
+        final Uri uri = syncUri();
+        if (uri == null || syncBusy) return;
+        syncBusy = true;
+        new Thread(() -> {
+            String text = null;
+            Exception error = null;
+            try {
+                StringBuilder sb = new StringBuilder();
+                try (InputStream is = getContentResolver().openInputStream(uri);
+                     BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = br.readLine()) != null) sb.append(line);
+                }
+                text = sb.toString();
+            } catch (Exception e) {
+                error = e;
+            }
+            final String fileText = text;
+            final Exception readError = error;
+            handler.post(() -> {
+                syncBusy = false;
+                if (readError != null) {
+                    recordSyncError(readError);
+                    if (manual) render();
+                    return;
+                }
+                if (fileText == null || fileText.trim().isEmpty()) {
+                    writeSyncFile(); // 空ファイルには現状を書き込む
+                    if (manual) render();
+                    return;
+                }
+                try {
+                    SyncLogic.Data remote = dataFromJson(new JSONObject(fileText));
+                    SyncLogic.Data merged = SyncLogic.merge(data, remote);
+                    boolean changed = !SyncLogic.equalsData(merged, data);
+                    if (changed) {
+                        data = merged;
+                        ensureDefaultList();
+                        save();
+                        syncKnownPeriods();
+                    }
+                    recordSyncOk();
+                    // マージ結果がリモートと違う場合は書き戻して伝播させる
+                    if (!SyncLogic.equalsData(merged, remote)) writeSyncFile();
+                    if (changed || manual) render();
+                } catch (Exception e) {
+                    recordSyncError(e);
+                    if (manual) render();
+                }
+            });
+        }).start();
+    }
+
+    /** 並べ替え後: orderKey を振り直して並び順の更新時刻を進める。 */
+    private void renumberLists() {
+        long now = System.currentTimeMillis();
+        for (int i = 0; i < data.lists.size(); i++) {
+            data.lists.get(i).orderKey = (i + 1) * SyncLogic.ORDER_STEP;
+            data.lists.get(i).orderUpdatedAt = now;
+        }
+    }
+
+    private void renumberTasks(SyncLogic.ListData l) {
+        long now = System.currentTimeMillis();
+        for (int i = 0; i < l.tasks.size(); i++) {
+            l.tasks.get(i).orderKey = (i + 1) * SyncLogic.ORDER_STEP;
+            l.tasks.get(i).orderUpdatedAt = now;
+        }
     }
 
     // ---------- reset crossing detection ----------
     private void syncKnownPeriods() {
         knownPeriods.clear();
         long now = System.currentTimeMillis();
-        for (CheckList l : lists) if ("auto".equals(l.mode))
+        for (SyncLogic.ListData l : data.lists) if ("auto".equals(l.mode))
             knownPeriods.put(l.id, PeriodLogic.periodStart(now, l.resetMinutes, TimeZone.getDefault()));
     }
 
     /** 期間が切り替わっていたら UI を更新しバナーを出す。戻り値: 切り替わりがあったか。 */
     private boolean checkCrossing(boolean animate) {
         long now = System.currentTimeMillis();
-        CheckList crossed = null;
-        for (CheckList l : lists) {
+        SyncLogic.ListData crossed = null;
+        for (SyncLogic.ListData l : data.lists) {
             if (!"auto".equals(l.mode)) continue;
             long ps = PeriodLogic.periodStart(now, l.resetMinutes, TimeZone.getDefault());
             Long known = knownPeriods.get(l.id);
@@ -228,7 +474,7 @@ public class MainActivity extends Activity {
 
     private void updateCountdown() {
         if (countdownView == null) return;
-        CheckList l = current();
+        SyncLogic.ListData l = current();
         if (l == null || !"auto".equals(l.mode)) return;
         long now = System.currentTimeMillis();
         long next = PeriodLogic.nextReset(now, l.resetMinutes, TimeZone.getDefault());
@@ -292,10 +538,15 @@ public class MainActivity extends Activity {
         root.addView(scroll, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        // version footer (v1.4): always visible at the very bottom of the
+        // version footer (v1.4, dynamic since v1.5): always visible at the very bottom of the
         // screen so the installed version can be read off a screenshot.
         TextView versionFooter = new TextView(this);
-        versionFooter.setText("DailyChecklist v1.4");
+        String versionName = "";
+        try {
+            PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            versionName = pi.versionName == null ? "" : pi.versionName;
+        } catch (Exception ignored) {}
+        versionFooter.setText("DailyChecklist v" + versionName);
         versionFooter.setTextSize(11);
         versionFooter.setTextColor(TEXT_MUTED);
         versionFooter.setGravity(Gravity.CENTER);
@@ -425,7 +676,7 @@ public class MainActivity extends Activity {
     private void render() {
         if (contentBox == null) return;
         contentBox.removeAllViews();
-        CheckList cur = current();
+        SyncLogic.ListData cur = current();
         if (cur == null) return;
         long now = System.currentTimeMillis();
 
@@ -436,7 +687,7 @@ public class MainActivity extends Activity {
         HorizontalScrollView hscroll = new HorizontalScrollView(this);
         LinearLayout tabs = new LinearLayout(this);
         tabs.setOrientation(LinearLayout.HORIZONTAL);
-        for (CheckList l : lists) {
+        for (SyncLogic.ListData l : data.lists) {
             TextView tb = tabChip(l.name, l.id.equals(cur.id));
             tb.setOnClickListener(v -> { currentId = l.id; settingsOpen = false; save(); render(); });
             tabs.addView(tb);
@@ -463,7 +714,7 @@ public class MainActivity extends Activity {
 
         // --- progress ---
         int done = 0;
-        for (TaskItem t : cur.tasks) if (isDone(cur, t, now)) done++;
+        for (SyncLogic.TaskData t : cur.tasks) if (isDone(cur, t, now)) done++;
         int total = cur.tasks.size(), remain = total - done;
         TextView prog = new TextView(this);
         prog.setTextSize(17); prog.setTypeface(Typeface.DEFAULT_BOLD);
@@ -510,7 +761,7 @@ public class MainActivity extends Activity {
 
         // --- tasks ---
         for (int i = 0; i < cur.tasks.size(); i++) {
-            final TaskItem t = cur.tasks.get(i);
+            final SyncLogic.TaskData t = cur.tasks.get(i);
             final int idx = i;
             boolean d = isDone(cur, t, now);
             // Two-line card: line 1 is checkbox + title ONLY, so the title always
@@ -553,9 +804,9 @@ public class MainActivity extends Activity {
             l2lp.setMargins(0, dp(6), 0, 0);
             line2.setLayoutParams(l2lp);
             TextView up = smallBtn("↑ 上へ"); up.setEnabled(idx > 0); up.setAlpha(idx > 0 ? 1f : 0.35f);
-            up.setOnClickListener(v -> { cur.tasks.remove(idx); cur.tasks.add(idx - 1, t); save(); render(); });
+            up.setOnClickListener(v -> { cur.tasks.remove(idx); cur.tasks.add(idx - 1, t); renumberTasks(cur); persist(); render(); });
             TextView down = smallBtn("↓ 下へ"); down.setEnabled(idx < cur.tasks.size() - 1); down.setAlpha(idx < cur.tasks.size() - 1 ? 1f : 0.35f);
-            down.setOnClickListener(v -> { cur.tasks.remove(idx); cur.tasks.add(idx + 1, t); save(); render(); });
+            down.setOnClickListener(v -> { cur.tasks.remove(idx); cur.tasks.add(idx + 1, t); renumberTasks(cur); persist(); render(); });
             TextView edit = smallBtn("編集");
             edit.setOnClickListener(v -> promptRenameTask(cur, t));
             TextView del = smallBtn("削除", true);
@@ -596,8 +847,12 @@ public class MainActivity extends Activity {
         add.setOnClickListener(v -> {
             String s = input.getText().toString().trim();
             if (s.isEmpty()) { Toast.makeText(this, "タスク名を入力してください", Toast.LENGTH_SHORT).show(); return; }
-            TaskItem t = new TaskItem(); t.id = newId(); t.name = s; t.checkedAt = 0;
-            cur.tasks.add(t); save(); render();
+            long nowMs = System.currentTimeMillis();
+            SyncLogic.TaskData t = new SyncLogic.TaskData();
+            t.id = newId(); t.name = s; t.checkedAt = 0; t.checkUpdatedAt = nowMs;
+            t.updatedAt = nowMs;
+            t.orderKey = SyncLogic.nextTaskOrderKey(cur); t.orderUpdatedAt = nowMs;
+            cur.tasks.add(t); persist(); render();
         });
         addRow.addView(add);
         contentBox.addView(addRow);
@@ -619,14 +874,104 @@ public class MainActivity extends Activity {
         ioRow.addView(imp, impLp);
         contentBox.addView(ioRow);
 
+        // --- sync card (v1.5): 設定画面が無いアプリなので、メイン画面下部の
+        // エクスポート/インポートの近くに置く (他アプリと共通の同期カード仕様)
+        contentBox.addView(syncCard());
+
         TextView note = new TextView(this);
         note.setTextSize(12); note.setTextColor(TEXT_MUTED);
         note.setPadding(0, dp(10), 0, 0);
-        note.setText("データはこの端末内にだけ保存されます（Web版とは同期しません）。");
+        note.setText("同期ファイルを設定しない場合、データはこの端末内にだけ保存されます（Web版とは同期しません）。");
         contentBox.addView(note);
     }
 
-    private LinearLayout buildSettingsPanel(CheckList cur) {
+
+    /** 同期カード (全アプリ共通仕様)。ボタンは TextView ベース (v1.4 の影対策)。 */
+    private LinearLayout syncCard() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(16), dp(14), dp(16), dp(16));
+        card.setBackground(flatCard(20));
+        flatten(card);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clp.setMargins(0, dp(14), 0, 0);
+        card.setLayoutParams(clp);
+
+        TextView head = new TextView(this);
+        head.setText("同期");
+        head.setTextSize(16);
+        head.setTypeface(Typeface.DEFAULT_BOLD);
+        head.setTextColor(TEXT_DARK);
+        card.addView(head);
+
+        Uri uri = syncUri();
+        TextView status1 = new TextView(this);
+        status1.setTextSize(13);
+        status1.setTextColor(TEXT_MUTED);
+        status1.setPadding(0, dp(6), 0, 0);
+        status1.setText(uri == null ? "同期ファイル：未設定" : "同期ファイル：" + syncFileName());
+        card.addView(status1);
+
+        TextView status2 = new TextView(this);
+        status2.setTextSize(13);
+        status2.setTextColor(TEXT_MUTED);
+        status2.setPadding(0, dp(2), 0, 0);
+        status2.setText(lastSyncLine());
+        card.addView(status2);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rlp.setMargins(0, dp(10), 0, 0);
+        row.setLayoutParams(rlp);
+        TextView pick = btn("同期ファイルを選ぶ", false);
+        pick.setOnClickListener(v -> new AlertDialog.Builder(this)
+            .setTitle("同期ファイル")
+            .setItems(new CharSequence[]{"既存のファイルを選ぶ", "新しく作る"}, (d, which) -> {
+                if (which == 0) {
+                    Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                    i.addCategory(Intent.CATEGORY_OPENABLE);
+                    i.setType("application/json");
+                    i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                        | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+                    startActivityForResult(i, REQ_SYNC_OPEN);
+                } else {
+                    Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                    i.addCategory(Intent.CATEGORY_OPENABLE);
+                    i.setType("application/json");
+                    i.putExtra(Intent.EXTRA_TITLE, "daily-checklist-sync.json");
+                    i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                        | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+                    startActivityForResult(i, REQ_SYNC_CREATE);
+                }
+            })
+            .setNegativeButton("キャンセル", null)
+            .show());
+        TextView now = btn("今すぐ同期する", false);
+        if (uri == null) {
+            now.setAlpha(0.4f);
+            now.setClickable(false);
+        } else {
+            now.setOnClickListener(v -> syncFromFile(true));
+        }
+        row.addView(pick, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        nlp.setMargins(dp(10), 0, 0, 0);
+        row.addView(now, nlp);
+        card.addView(row);
+
+        TextView note = new TextView(this);
+        note.setTextSize(12);
+        note.setTextColor(TEXT_MUTED);
+        note.setPadding(0, dp(10), 0, 0);
+        note.setText("1台目で同期ファイルを作り、2台目では同じファイルを選んでください。変更は自動で同期されます。");
+        card.addView(note);
+        return card;
+    }
+
+    private LinearLayout buildSettingsPanel(SyncLogic.ListData cur) {
         LinearLayout p = new LinearLayout(this);
         p.setOrientation(LinearLayout.VERTICAL);
         p.setPadding(dp(16), dp(14), dp(16), dp(16));
@@ -653,20 +998,20 @@ public class MainActivity extends Activity {
         saveName.setOnClickListener(v -> {
             String s = nameInput.getText().toString().trim();
             if (s.isEmpty()) { Toast.makeText(this, "リスト名を入力してください", Toast.LENGTH_SHORT).show(); return; }
-            cur.name = s; save(); render();
+            cur.name = s; cur.updatedAt = System.currentTimeMillis(); persist(); render();
             Toast.makeText(this, "名前を変更しました", Toast.LENGTH_SHORT).show();
         });
         nameRow.addView(saveName);
         p.addView(nameRow);
 
         // move left/right
-        int pos = lists.indexOf(cur);
+        int pos = data.lists.indexOf(cur);
         LinearLayout moveRow = new LinearLayout(this);
         moveRow.setOrientation(LinearLayout.HORIZONTAL);
         TextView left = smallBtn("← 左へ"); left.setEnabled(pos > 0);
-        left.setOnClickListener(v -> { lists.remove(cur); lists.add(pos - 1, cur); save(); render(); });
-        TextView right = smallBtn("右へ →"); right.setEnabled(pos < lists.size() - 1);
-        right.setOnClickListener(v -> { lists.remove(cur); lists.add(pos + 1, cur); save(); render(); });
+        left.setOnClickListener(v -> { data.lists.remove(cur); data.lists.add(pos - 1, cur); renumberLists(); persist(); render(); });
+        TextView right = smallBtn("右へ →"); right.setEnabled(pos < data.lists.size() - 1);
+        right.setOnClickListener(v -> { data.lists.remove(cur); data.lists.add(pos + 1, cur); renumberLists(); persist(); render(); });
         moveRow.addView(left); moveRow.addView(right);
         p.addView(moveRow);
 
@@ -679,7 +1024,8 @@ public class MainActivity extends Activity {
         rg.check("manual".equals(cur.mode) ? 2 : 1);
         rg.setOnCheckedChangeListener((g, id) -> {
             cur.mode = (id == 2) ? "manual" : "auto";
-            save(); syncKnownPeriods(); render();
+            cur.updatedAt = System.currentTimeMillis();
+            persist(); syncKnownPeriods(); render();
         });
         p.addView(rg);
 
@@ -687,7 +1033,7 @@ public class MainActivity extends Activity {
         TextView timeBtn = btn("リセット時刻: " + fmtTime(cur.resetMinutes), false);
         timeBtn.setEnabled("auto".equals(cur.mode));
         timeBtn.setOnClickListener(v -> new TimePickerDialog(this,
-            (view, h, m) -> { cur.resetMinutes = h * 60 + m; save(); syncKnownPeriods(); render(); },
+            (view, h, m) -> { cur.resetMinutes = h * 60 + m; cur.updatedAt = System.currentTimeMillis(); persist(); syncKnownPeriods(); render(); },
             cur.resetMinutes / 60, cur.resetMinutes % 60, true).show());
         p.addView(timeBtn);
 
@@ -705,20 +1051,23 @@ public class MainActivity extends Activity {
     }
 
     // ---------- actions ----------
-    private void toggleTask(CheckList l, TaskItem t) {
+    private void toggleTask(SyncLogic.ListData l, SyncLogic.TaskData t) {
         long now = System.currentTimeMillis();
         t.checkedAt = isDone(l, t, now) ? 0 : now;
-        save(); render();
+        t.checkUpdatedAt = now;
+        persist(); render();
     }
 
-    private void confirmManualReset(CheckList l) {
+    private void confirmManualReset(SyncLogic.ListData l) {
         new AlertDialog.Builder(this)
             .setTitle("リセットしますか？")
             .setMessage("『" + l.name + "』のチェックを全部外します。")
             .setPositiveButton("リセット", (d, w) -> {
-                l.manualResetAt = System.currentTimeMillis();
-                for (TaskItem t : l.tasks) t.checkedAt = 0;
-                save(); render(); showBanner("『" + l.name + "』をリセットしました");
+                long now = System.currentTimeMillis();
+                l.manualResetAt = now;
+                l.updatedAt = now;
+                for (SyncLogic.TaskData t : l.tasks) { t.checkedAt = 0; t.checkUpdatedAt = now; }
+                persist(); render(); showBanner("『" + l.name + "』をリセットしました");
             })
             .setNegativeButton("キャンセル", null).show();
     }
@@ -731,42 +1080,52 @@ public class MainActivity extends Activity {
             .setPositiveButton("追加", (d, w) -> {
                 String s = input.getText().toString().trim();
                 if (s.isEmpty()) s = "新しいリスト";
-                CheckList l = new CheckList();
+                long now = System.currentTimeMillis();
+                SyncLogic.ListData l = new SyncLogic.ListData();
                 l.id = newId(); l.name = s; l.mode = "auto"; l.resetMinutes = 4 * 60;
-                lists.add(l); currentId = l.id; save(); syncKnownPeriods(); render();
+                l.updatedAt = now;
+                l.orderKey = SyncLogic.nextListOrderKey(data); l.orderUpdatedAt = now;
+                data.lists.add(l); currentId = l.id; persist(); syncKnownPeriods(); render();
             })
             .setNegativeButton("キャンセル", null).show();
     }
 
-    private void promptRenameTask(CheckList l, TaskItem t) {
+    private void promptRenameTask(SyncLogic.ListData l, SyncLogic.TaskData t) {
         EditText input = new EditText(this);
         input.setText(t.name); input.setSingleLine(true);
         new AlertDialog.Builder(this).setTitle("タスク名を変更")
             .setView(input)
             .setPositiveButton("保存", (d, w) -> {
                 String s = input.getText().toString().trim();
-                if (!s.isEmpty()) { t.name = s; save(); render(); }
+                if (!s.isEmpty()) { t.name = s; t.updatedAt = System.currentTimeMillis(); persist(); render(); }
             })
             .setNegativeButton("キャンセル", null).show();
     }
 
-    private void confirmDeleteTask(CheckList l, TaskItem t) {
+    private void confirmDeleteTask(SyncLogic.ListData l, SyncLogic.TaskData t) {
         new AlertDialog.Builder(this).setTitle("タスクを削除")
             .setMessage("「" + t.name + "」を削除しますか？")
-            .setPositiveButton("削除", (d, w) -> { l.tasks.remove(t); save(); render(); })
+            .setPositiveButton("削除", (d, w) -> {
+                l.tasks.remove(t);
+                data.taskTombstones.put(t.id, System.currentTimeMillis());
+                persist(); render();
+            })
             .setNegativeButton("キャンセル", null).show();
     }
 
-    private void confirmDeleteList(CheckList l) {
-        if (lists.size() <= 1) {
+    private void confirmDeleteList(SyncLogic.ListData l) {
+        if (data.lists.size() <= 1) {
             Toast.makeText(this, "最後のリストは削除できません", Toast.LENGTH_SHORT).show(); return;
         }
         new AlertDialog.Builder(this).setTitle("リストを削除")
             .setMessage("『" + l.name + "』とそのタスクを削除しますか？")
             .setPositiveButton("削除", (d, w) -> {
-                lists.remove(l);
-                if (l.id.equals(currentId)) currentId = lists.get(0).id;
-                settingsOpen = false; save(); syncKnownPeriods(); render();
+                long now = System.currentTimeMillis();
+                data.lists.remove(l);
+                data.listTombstones.put(l.id, now);
+                for (SyncLogic.TaskData t : l.tasks) data.taskTombstones.put(t.id, now);
+                if (l.id.equals(currentId)) currentId = data.lists.get(0).id;
+                settingsOpen = false; persist(); syncKnownPeriods(); render();
             })
             .setNegativeButton("キャンセル", null).show();
     }
@@ -774,12 +1133,8 @@ public class MainActivity extends Activity {
     // ---------- export / import (SAF) ----------
     private void startExport() {
         try {
-            JSONObject rootJ = new JSONObject();
-            rootJ.put("app", "daily-checklist"); rootJ.put("version", 1);
+            JSONObject rootJ = dataToJson(data);
             rootJ.put("exportedAt", System.currentTimeMillis());
-            JSONArray arr = new JSONArray();
-            for (CheckList l : lists) arr.put(listToJson(l));
-            rootJ.put("lists", arr);
             pendingExport = rootJ.toString(2);
         } catch (Exception e) {
             Toast.makeText(this, "エクスポート用データの作成に失敗しました", Toast.LENGTH_LONG).show(); return;
@@ -798,11 +1153,26 @@ public class MainActivity extends Activity {
         startActivityForResult(i, REQ_IMPORT);
     }
 
-    @Override protected void onActivityResult(int req, int res, Intent data) {
-        super.onActivityResult(req, res, data);
-        if (res != RESULT_OK || data == null || data.getData() == null) return;
-        Uri uri = data.getData();
-        if (req == REQ_EXPORT) {
+    @Override protected void onActivityResult(int req, int res, Intent intentData) {
+        super.onActivityResult(req, res, intentData);
+        if (res != RESULT_OK || intentData == null || intentData.getData() == null) return;
+        Uri uri = intentData.getData();
+        if (req == REQ_SYNC_OPEN || req == REQ_SYNC_CREATE) {
+            try {
+                getContentResolver().takePersistableUriPermission(uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+            } catch (Exception ignored) {}
+            prefs().edit().putString("syncUri", uri.toString())
+                .putString("syncFileName", queryDisplayName(uri))
+                .remove("lastSyncError").apply();
+            Toast.makeText(this, "同期ファイルを設定しました", Toast.LENGTH_SHORT).show();
+            render();
+            if (req == REQ_SYNC_CREATE) {
+                writeSyncFile();
+            } else {
+                syncFromFile();
+            }
+        } else if (req == REQ_EXPORT) {
             try (OutputStream os = getContentResolver().openOutputStream(uri)) {
                 os.write(pendingExport.getBytes(StandardCharsets.UTF_8));
                 Toast.makeText(this, "エクスポートしました", Toast.LENGTH_SHORT).show();
@@ -822,15 +1192,25 @@ public class MainActivity extends Activity {
                 else arr = new JSONObject(text).getJSONArray("lists");
                 if (arr.length() == 0) throw new Exception("empty");
                 int added = 0;
+                long now = System.currentTimeMillis();
                 for (int i = 0; i < arr.length(); i++) {
                     JSONObject j = arr.getJSONObject(i);
                     if (!j.has("name") || !j.has("tasks")) throw new Exception("bad list");
-                    CheckList l = listFromJson(j);
+                    SyncLogic.ListData l = listFromJson(j);
                     l.id = newId(); // 既存と衝突させず新規リストとして追加
-                    for (TaskItem t : l.tasks) t.id = newId();
-                    lists.add(l); added++;
+                    l.updatedAt = now;
+                    l.orderKey = SyncLogic.nextListOrderKey(data); l.orderUpdatedAt = now;
+                    for (int k = 0; k < l.tasks.size(); k++) {
+                        SyncLogic.TaskData t = l.tasks.get(k);
+                        t.id = newId();
+                        t.updatedAt = now;
+                        t.checkUpdatedAt = now;
+                        t.orderKey = (k + 1) * SyncLogic.ORDER_STEP;
+                        t.orderUpdatedAt = now;
+                    }
+                    data.lists.add(l); added++;
                 }
-                save(); syncKnownPeriods(); render();
+                persist(); syncKnownPeriods(); render();
                 Toast.makeText(this, added + " 件のリストをインポートしました", Toast.LENGTH_LONG).show();
             } catch (Exception e) {
                 Toast.makeText(this, "インポートに失敗しました：ファイル形式が正しくありません", Toast.LENGTH_LONG).show();
