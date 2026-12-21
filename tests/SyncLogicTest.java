@@ -1,4 +1,4 @@
-import jp.muse.dailychecklist.SyncLogic;
+import io.github.khys.dailychecklist.SyncLogic;
 
 import java.util.UUID;
 

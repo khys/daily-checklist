@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="jp.muse.dailychecklist">
-    <application android:label="デイリーチェックリスト" android:theme="@style/AppTheme"
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="io.github.khys.dailychecklist">
+    <!-- v1.8: 診断レポートの Firestore 送信に必要。それ以外の通信はしない -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <application android:name=".DailyApp" android:label="デイリーチェックリスト" android:theme="@style/AppTheme"
         android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher_round">
         <activity android:name=".MainActivity" android:exported="true">
             <intent-filter>

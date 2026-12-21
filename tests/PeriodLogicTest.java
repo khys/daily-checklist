@@ -1,4 +1,4 @@
-import jp.muse.dailychecklist.PeriodLogic;
+import io.github.khys.dailychecklist.PeriodLogic;
 import java.util.Calendar;
 import java.util.TimeZone;
 

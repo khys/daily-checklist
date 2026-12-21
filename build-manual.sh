@@ -4,8 +4,8 @@ set -e
 cd "$(dirname "$0")"
 TC="${ANDROID_TOOLCHAIN:-$HOME/workspace/android-toolchain}"
 export JAVA_HOME="${JAVA_HOME:-$TC/jdk}"
-BT="$TC/sdk/build-tools/34.0.0"
-AJAR="$TC/sdk/platforms/android-34/android.jar"
+BT="$TC/sdk/build-tools/36.0.0"
+AJAR="$TC/sdk/platforms/android-36/android.jar"
 PATH="$JAVA_HOME/bin:$BT:$PATH"
 OUT=build-manual; rm -rf "$OUT"; mkdir -p "$OUT/gen" "$OUT/classes" "$OUT/dex"
 
@@ -13,7 +13,7 @@ echo "[1/6] aapt2 compile"
 aapt2 compile --dir app/src/main/res -o "$OUT/res.zip"
 echo "[2/6] aapt2 link"
 aapt2 link -o "$OUT/unsigned.apk" -I "$AJAR" --manifest app/src/main/AndroidManifest.xml \
-  --java "$OUT/gen" --min-sdk-version 24 --target-sdk-version 34 --version-code 7 --version-name 1.6 "$OUT/res.zip"
+  --java "$OUT/gen" --min-sdk-version 24 --target-sdk-version 36 --version-code 9 --version-name 1.8 "$OUT/res.zip"
 echo "[3/6] javac"
 find app/src/main/java "$OUT/gen" -name '*.java' > "$OUT/sources.txt"
 javac -encoding UTF-8 -source 8 -target 8 -cp "$AJAR" -d "$OUT/classes" @"$OUT/sources.txt" 2>/dev/null || \
