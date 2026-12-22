@@ -1,3 +1,8 @@
+# push / pull request のたびに JVM テストを実行し、デバッグAPKを
+# アーティファクトとして保存する。
+# 注意: 署名はランナーが自動生成するデバッグ鍵のため、実行ごとに鍵が変わり
+# 既存インストールへの上書きはできない（動作確認用）。配布用APK/AABの署名は
+# CI では行わず、別途行う。
 name: Build
 
 on:
@@ -18,19 +23,33 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Run PeriodLogic tests
+      # tests/run-tests.sh は $ANDROID_TOOLCHAIN/sdk/platforms/android-36/android.jar
+      # を期待する。ランナー同梱SDKに android-36 を入れてレイアウトを合わせる。
+      - name: Prepare Android SDK layout for tests
+        run: |
+          yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-36" "build-tools;35.0.0" >/dev/null
+          mkdir -p "$RUNNER_TEMP/toolchain"
+          ln -s "$ANDROID_SDK_ROOT" "$RUNNER_TEMP/toolchain/sdk"
+          ln -s "$JAVA_HOME" "$RUNNER_TEMP/toolchain/jdk"
+          echo "ANDROID_TOOLCHAIN=$RUNNER_TEMP/toolchain" >> "$GITHUB_ENV"
+
+      - name: Run JVM tests
         run: bash tests/run-tests.sh
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.9'
+          # compileSdk 36 には AGP 8.9.1 以上が必要で、その AGP は
+          # Gradle 8.11.1 以上を要求する（build.gradle の AGP 更新とセット）
+          gradle-version: '8.11.1'
 
       - name: Build debug APK
-        run: gradle :app:assembleDebug
+        run: gradle :app:assembleDebug --stacktrace
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: DailyChecklist-debug
           path: app/build/outputs/apk/debug/*.apk
+          retention-days: 30
